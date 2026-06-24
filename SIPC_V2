@@ -4,38 +4,75 @@ import sqlite3
 import time
 import re
 import os
+import logging
+import shutil
 import RPi.GPIO as GPIO
+from datetime import datetime
 
-# ── Configuração ──────────────────────────────────────────────
+# ---------------------------------------------
+# Configuração
+# ---------------------------------------------
 PASTA_IMAGENS     = '/home/miguel/sipc/imagens'
 PASTA_PROCESSADAS = '/home/miguel/sipc/processadas'
+PASTA_PARA_ENVIAR = '/home/miguel/sipc/para_enviar'
+PASTA_LOGS        = '/home/miguel/sipc/logs'
 DB_PATH           = '/home/miguel/sipc/matriculas.db'
 
-SERVO_PIN         = 18       # GPIO18 (Pin 12) - PWM
-DUTY_FECHADO      = 3.0      # Posição fechada (~0°)
-DUTY_ABERTO       = 7.5      # Posição aberta (~90°)
-TEMPO_ABERTO      = 5        # Segundos que a cancela fica aberta
+SERVO_PIN         = 18
+DUTY_FECHADO      = 3.0   # ajusta conforme o teu servo
+DUTY_ABERTO       = 7.5   # ajusta conforme o teu servo
+DUTY_NEGAR        = 4.0   # valor seguro para vibração — não força contra batente
+TEMPO_ABERTO      = 5
+INTERVALO_DEMO    = 15
+INTERVALO_RESET   = 120
 
-os.makedirs(PASTA_IMAGENS, exist_ok=True)
-os.makedirs(PASTA_PROCESSADAS, exist_ok=True)
+# ---------------------------------------------
+# Pastas
+# ---------------------------------------------
+for pasta in (PASTA_IMAGENS, PASTA_PROCESSADAS, PASTA_PARA_ENVIAR, PASTA_LOGS):
+    os.makedirs(pasta, exist_ok=True)
 
-# ── Base de dados ─────────────────────────────────────────────
-conn   = sqlite3.connect(DB_PATH)
-cursor = conn.cursor()
-cursor.execute("""
-    CREATE TABLE IF NOT EXISTS autorizadas (
-        matricula TEXT PRIMARY KEY
-    )
-""")
-conn.commit()
+# ---------------------------------------------
+# Logging
+# ---------------------------------------------
+log_file = os.path.join(PASTA_LOGS, f"sipc_{datetime.now().strftime('%Y%m%d')}.log")
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s | %(levelname)s | %(message)s',
+    datefmt='%Y-%m-%d %H:%M:%S',
+    handlers=[
+        logging.FileHandler(log_file, encoding='utf-8'),
+        logging.StreamHandler()
+    ]
+)
+log = logging.getLogger(__name__)
 
-# ── Servo ─────────────────────────────────────────────────────
+# ---------------------------------------------
+# Base de Dados
+# ---------------------------------------------
+def conectar_bd():
+    """Abre ligação à BD e garante que a tabela existe."""
+    c = sqlite3.connect(DB_PATH)
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS autorizadas (
+            matricula TEXT PRIMARY KEY
+        )
+    """)
+    c.commit()
+    return c
+
+def verificar(cursor_bd, matricula):
+    cursor_bd.execute("SELECT 1 FROM autorizadas WHERE matricula = ?", (matricula,))
+    return cursor_bd.fetchone() is not None
+
+# ---------------------------------------------
+# Servo
+# ---------------------------------------------
 GPIO.setmode(GPIO.BCM)
 GPIO.setup(SERVO_PIN, GPIO.OUT)
 servo = GPIO.PWM(SERVO_PIN, 50)
 servo.start(0)
 time.sleep(0.5)
-print("✅ Servo iniciado")
 
 def mover_servo(duty, duracao):
     servo.ChangeDutyCycle(duty)
@@ -43,16 +80,33 @@ def mover_servo(duty, duracao):
     servo.ChangeDutyCycle(0)
     time.sleep(0.2)
 
+# Força posição conhecida ao arrancar
+mover_servo(DUTY_FECHADO, 0.5)
+log.info("Servo iniciado — cancela fechada")
+
 def abrir_cancela():
     mover_servo(DUTY_ABERTO, TEMPO_ABERTO)
     mover_servo(DUTY_FECHADO, 0.5)
 
 def negar_acesso():
+    # Usa DUTY_NEGAR em vez de DUTY_FECHADO+0.5 — valor controlado, não força batente
     for _ in range(2):
-        mover_servo(DUTY_FECHADO + 0.5, 0.2)
+        mover_servo(DUTY_NEGAR, 0.2)
         mover_servo(DUTY_FECHADO, 0.2)
 
-# ── OCR ───────────────────────────────────────────────────────
+# ---------------------------------------------
+# OCR / Processamento de Imagem
+# ---------------------------------------------
+def ficheiro_estavel(caminho, intervalo=0.5):
+    """Garante que o ficheiro não está a ser escrito antes de o ler."""
+    try:
+        tam1 = os.path.getsize(caminho)
+        time.sleep(intervalo)
+        tam2 = os.path.getsize(caminho)
+        return tam1 == tam2 and tam1 > 0
+    except OSError:
+        return False
+
 def normalizar_matricula(texto):
     limpo = texto.replace('-', '').replace(' ', '')
     if len(limpo) == 6:
@@ -65,7 +119,8 @@ def matricula_valida(matricula):
 def extrair_matricula(caminho):
     img = cv2.imread(caminho)
     if img is None:
-        return ""
+        # Lança exceção explícita — fica visível no log de erro
+        raise ValueError(f"Não foi possível ler a imagem: {caminho}")
 
     altura, largura = img.shape[:2]
     margem_esq = int(largura * 0.15)
@@ -85,59 +140,143 @@ def extrair_matricula(caminho):
 
     config = '--psm 7 -c tessedit_char_whitelist=ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'
 
+    # Tentativa 1: Otsu
     texto = pytesseract.image_to_string(thresh_otsu, config=config)
     limpo = re.sub(r'[^A-Z0-9]', '', texto.upper().strip())
+    log.info("OCR Otsu: '%s'", limpo)
 
+    # Tentativa 2: adaptativo (se Otsu não deu 6 caracteres)
     if len(limpo) != 6:
         texto = pytesseract.image_to_string(thresh_adapt, config=config)
         limpo = re.sub(r'[^A-Z0-9]', '', texto.upper().strip())
+        log.info("OCR Adaptativo: '%s'", limpo)
 
     return normalizar_matricula(limpo)
 
-# ── Base de dados ─────────────────────────────────────────────
-def verificar(matricula):
-    cursor.execute("SELECT * FROM autorizadas WHERE matricula = ?", (matricula,))
-    return cursor.fetchone() is not None
+# ---------------------------------------------
+# Processar Imagem
+# ---------------------------------------------
+def processar(caminho, cursor_bd, processados):
+    nome = os.path.basename(caminho)
 
-# ── Processar imagem ──────────────────────────────────────────
-def processar(caminho):
-    print(f"\n📷 Imagem detetada: {os.path.basename(caminho)}")
-    matricula = extrair_matricula(caminho)
-    print(f"🔍 Matrícula lida: '{matricula}'")
+    if nome in processados:
+        return
 
-    if not matricula_valida(matricula):
-        print("⚠️  Matrícula inválida — ignorada")
-    elif verificar(matricula):
-        print("✅ AUTORIZADO - A abrir cancela")
-        abrir_cancela()
-    else:
-        print("❌ NEGADO - Matrícula não autorizada")
-        negar_acesso()
+    if not ficheiro_estavel(caminho):
+        log.warning("Ficheiro '%s' ainda em escrita, a aguardar.", nome)
+        return
 
-    destino = os.path.join(PASTA_PROCESSADAS, os.path.basename(caminho))
-    os.rename(caminho, destino)
+    log.info("Imagem detetada: %s", nome)
 
-# ── Loop principal ────────────────────────────────────────────
-print(f"\n👀 A monitorizar: {PASTA_IMAGENS}")
-print("Sistema pronto...\n")
+    try:
+        matricula = extrair_matricula(caminho)
+        log.info("Matrícula lida: '%s'", matricula)
 
-try:
-    while True:
-        ficheiros = [
-            f for f in os.listdir(PASTA_IMAGENS)
-            if f.lower().endswith(('.jpg', '.jpeg', '.png'))
-        ]
-        if ficheiros:
-            caminho_completo = os.path.join(PASTA_IMAGENS, sorted(ficheiros)[0])
-            processar(caminho_completo)
-        time.sleep(2)
+        if not matricula_valida(matricula):
+            log.warning("Matrícula inválida ou ilegível: '%s' — ignorada", matricula)
+        elif verificar(cursor_bd, matricula):
+            log.info("AUTORIZADO — %s — a abrir cancela", matricula)
+            abrir_cancela()
+        else:
+            log.warning("NEGADO — %s — matrícula não autorizada", matricula)
+            negar_acesso()
 
-except KeyboardInterrupt:
-    print("\n🛑 A encerrar...")
+    except Exception as e:
+        log.error("Erro ao processar '%s': %s", nome, e)
 
-finally:
-    servo.ChangeDutyCycle(0)
-    servo.stop()
-    GPIO.cleanup()
-    conn.close()
-    print("✅ Recursos libertados")
+    # Move sempre — mesmo em caso de erro — para não reprocessar
+    destino = os.path.join(PASTA_PROCESSADAS, nome)
+    try:
+        shutil.move(caminho, destino)
+    except Exception as e:
+        log.warning("Não conseguiu mover '%s': %s — marcado para ignorar.", nome, e)
+        processados.add(nome)
+
+# ---------------------------------------------
+# Fila de Demonstração
+# ---------------------------------------------
+def carregar_proxima_da_fila():
+    ficheiros = sorted([
+        f for f in os.listdir(PASTA_PARA_ENVIAR)
+        if f.lower().endswith(('.jpg', '.jpeg', '.png'))
+    ])
+    if not ficheiros:
+        return False
+    origem  = os.path.join(PASTA_PARA_ENVIAR, ficheiros[0])
+    destino = os.path.join(PASTA_IMAGENS,     ficheiros[0])
+    try:
+        shutil.move(origem, destino)
+        log.info("Imagem carregada da fila: %s", ficheiros[0])
+        return True
+    except Exception as e:
+        log.error("Erro ao carregar da fila '%s': %s", ficheiros[0], e)
+        return False
+
+def resetar_ciclo(processados):
+    ficheiros = [
+        f for f in os.listdir(PASTA_PROCESSADAS)
+        if f.lower().endswith(('.jpg', '.jpeg', '.png'))
+    ]
+    if not ficheiros:
+        return
+
+    # Log periódico durante a espera — sistema não parece morto
+    log.info("Ciclo completo — próximo ciclo em %d segundos...", INTERVALO_RESET)
+    for restante in range(INTERVALO_RESET, 0, -30):
+        time.sleep(min(30, restante))
+        if restante > 30:
+            log.info("Aguardando reset... %ds restantes", restante - 30)
+
+    for f in ficheiros:
+        origem  = os.path.join(PASTA_PROCESSADAS, f)
+        destino = os.path.join(PASTA_PARA_ENVIAR,  f)
+        try:
+            shutil.move(origem, destino)
+        except Exception as e:
+            log.error("Erro ao repor '%s': %s", f, e)
+
+    processados.clear()
+    log.info("Imagens repostas — novo ciclo a começar")
+
+# ---------------------------------------------
+# Loop Principal
+# ---------------------------------------------
+def main():
+    conn    = conectar_bd()
+    cursor_bd = conn.cursor()
+    processados = set()
+
+    log.info("A monitorizar: %s", PASTA_IMAGENS)
+    log.info("Fila de demonstração: %s", PASTA_PARA_ENVIAR)
+    log.info("Sistema pronto.")
+
+    try:
+        while True:
+            ficheiros = [
+                f for f in os.listdir(PASTA_IMAGENS)
+                if f.lower().endswith(('.jpg', '.jpeg', '.png'))
+            ]
+
+            if ficheiros:
+                caminho = os.path.join(PASTA_IMAGENS, sorted(ficheiros)[0])
+                processar(caminho, cursor_bd, processados)
+                carregar_proxima_da_fila()
+                log.info("Próxima matrícula em %d segundos...", INTERVALO_DEMO)
+                time.sleep(INTERVALO_DEMO)
+            else:
+                if not carregar_proxima_da_fila():
+                    resetar_ciclo(processados)
+                time.sleep(2)
+
+    except KeyboardInterrupt:
+        log.info("Interrompido pelo utilizador.")
+
+    finally:
+        servo.ChangeDutyCycle(0)
+        servo.stop()
+        GPIO.cleanup()
+        conn.close()
+        log.info("Recursos libertados. Sistema encerrado.")
+
+if __name__ == '__main__':
+    main()
